@@ -1,0 +1,1089 @@
+---
+title: "Sri Lanka Dengue Surveillance Dashboard"
+author: ""
+format:
+  dashboard:
+    theme: flatly
+    orientation: rows
+    scrolling: true
+server: shiny
+---
+
+```{r}
+#| context: setup
+#| include: false
+
+required_pkgs <- c("tidyverse","lubridate","tsibble","feasts",
+                   "plotly","DT","zoo","shiny","bslib","bsicons")
+new_pkgs <- required_pkgs[!(required_pkgs %in% installed.packages()[,"Package"])]
+if (length(new_pkgs)) install.packages(new_pkgs, repos="https://cloud.r-project.org")
+
+if (!requireNamespace("denguedatahub", quietly=TRUE)) {
+  tryCatch(
+    install.packages("denguedatahub", repos="https://cloud.r-project.org"),
+    error=function(e){
+      if (!requireNamespace("devtools",quietly=TRUE)) install.packages("devtools")
+      devtools::install_github("thiyangt/denguedatahub", dependencies=FALSE)
+    }
+  )
+}
+
+library(denguedatahub); library(tidyverse); library(lubridate)
+library(tsibble); library(feasts); library(plotly)
+library(DT); library(zoo); library(shiny); library(bslib); library(bsicons)
+
+data("srilanka_weekly_data")
+
+dengue <- srilanka_weekly_data %>%
+  mutate(
+    start.date = mdy(start.date),
+    end.date   = mdy(end.date),
+    year       = year(start.date),
+    month      = month(start.date, label=TRUE, abbr=TRUE),
+    month_num  = month(start.date),
+    epi_week   = week(start.date)
+  ) %>%
+  filter(!is.na(start.date), !is.na(cases)) %>%
+  arrange(start.date, district)
+
+# Sri Lanka district populations (2022 census estimates)
+pop_df <- tibble(
+  district = c("Colombo","Gampaha","Kalutara","Kandy","Matale","Nuwara Eliya",
+               "Galle","Matara","Hambantota","Jaffna","Kilinochchi","Mannar",
+               "Vavuniya","Mullaitivu","Batticaloa","Ampara","Trincomalee",
+               "Kurunegala","Puttalam","Anuradhapura","Polonnaruwa","Badulla",
+               "Moneragala","Ratnapura","Kegalle"),
+  population = c(2323964,2304833,1221948,1375382,484531,711644,
+                 1142663,872666,676424,609189,127000,118000,
+                 210000,97000,586905,717971,404999,
+                 1686237,801806,929558,427665,950649,
+                 479941,1167422,869327)
+)
+
+district_list <- sort(unique(dengue$district))
+year_range    <- range(dengue$year, na.rm=TRUE)
+
+# Colours 
+COL <- list(
+  red    = "#C0392B",
+  orange = "#E67E22",
+  navy   = "#2C3E50",
+  green  = "#27AE60",
+  purple = "#8E44AD",
+  grey   = "#85929E",
+  light  = "#ECF0F1",
+  mid    = "#BDC3C7"
+)
+```
+
+##  {.sidebar width="230px"}
+
+### Controls
+
+```{r}
+tags$style("
+  .sidebar-title { font-weight:700; font-size:13px; color:#2C3E50; margin-bottom:4px; }
+  .sidebar-note  { font-size:10px; color:#95a5a6; margin-top:6px; line-height:1.4; }
+  .dl-btn { width:100%; background:#C0392B; color:white; border:none;
+             border-radius:5px; padding:7px; font-size:12px; cursor:pointer; }
+")
+
+sliderInput("year_sel","Year Range",
+            min=year_range[1], max=year_range[2],
+            value=year_range, sep="", step=1, ticks=FALSE)
+
+hr()
+
+selectInput("district_sel","District",
+            choices  = c("All Districts"="ALL", district_list),
+            selected = "ALL", multiple=FALSE,
+            selectize=TRUE)
+
+tags$p(class="sidebar-note",
+  "Select one district to filter all views, or choose 'All Districts' for national totals.")
+
+hr()
+
+selectInput("district_multi","Districts (multi-compare)",
+            choices  = district_list,
+            selected = c("Colombo","Gampaha","Kandy"),
+            multiple = TRUE)
+
+tags$p(class="sidebar-note",
+  "Multi-compare selector is used only on the District Profiles page.")
+
+hr()
+
+downloadButton("dl_csv","Download Filtered Data", class="dl-btn")
+
+hr()
+tags$p(class="sidebar-note",
+  "Data: National Dengue Control Unit, Ministry of Health, Sri Lanka.
+   ")
+```
+
+```{r}
+#| context: server
+
+#  filtered data (single district) ───────────────────────────────
+filtered <- reactive({
+  df <- dengue %>% filter(year >= input$year_sel[1], year <= input$year_sel[2])
+  if (input$district_sel != "ALL")
+    df <- df %>% filter(district == input$district_sel)
+  df
+})
+
+weekly_nat <- reactive({
+  filtered() %>%
+    group_by(start.date, year, month, month_num, epi_week) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    arrange(start.date)
+})
+
+output$dl_csv <- downloadHandler(
+  filename = function() paste0("dengue_SL_", Sys.Date(), ".csv"),
+  content  = function(file) write.csv(filtered(), file, row.names=FALSE)
+)
+```
+
+# The Big Picture
+
+## Row {height="22%"}
+
+```{r}
+#| title: "Total Cases"
+value_box(
+  title    = "Total Reported Cases",
+  value    = textOutput("kpi_total"),
+  showcase = bs_icon("virus"),
+  theme    = value_box_theme(bg="#C0392B", fg="white")
+)
+```
+
+```{r}
+#| title: "Peak Week"
+value_box(
+  title    = "Highest Single Week",
+  value    = textOutput("kpi_peak"),
+  showcase = bs_icon("graph-up-arrow"),
+  theme    = value_box_theme(bg="#E67E22", fg="white")
+)
+```
+
+```{r}
+#| title: "Top District"
+value_box(
+  title    = "Highest Burden District",
+  value    = textOutput("kpi_district"),
+  showcase = bs_icon("geo-alt-fill"),
+  theme    = value_box_theme(bg="#2C3E50", fg="white")
+)
+```
+
+```{r}
+#| title: "Worst Year"
+value_box(
+  title    = "Worst Outbreak Year",
+  value    = textOutput("kpi_year"),
+  showcase = bs_icon("calendar-x"),
+  theme    = value_box_theme(bg="#8E44AD", fg="white")
+)
+```
+
+```{r}
+#| title: "Avg Weekly Cases"
+value_box(
+  title    = "Average Weekly Cases",
+  value    = textOutput("kpi_avg"),
+  showcase = bs_icon("calculator"),
+  theme    = value_box_theme(bg="#27AE60", fg="white")
+)
+```
+
+```{r}
+#| context: server
+
+output$kpi_total    <- renderText(format(sum(filtered()$cases,na.rm=TRUE),big.mark=","))
+
+output$kpi_peak     <- renderText({
+  df <- weekly_nat(); if(nrow(df)==0) return("N/A")
+  pk <- df %>% slice_max(cases,n=1)
+  paste0(format(pk$cases[1],big.mark=",")," (Wk ",pk$epi_week[1],", ",pk$year[1],")")
+})
+
+output$kpi_district <- renderText({
+  df <- dengue %>% filter(year>=input$year_sel[1],year<=input$year_sel[2]) %>%
+    group_by(district) %>% summarise(cases=sum(cases,na.rm=TRUE)) %>% slice_max(cases,n=1)
+  if(nrow(df)==0) return("N/A"); df$district[1]
+})
+
+output$kpi_year <- renderText({
+  df <- filtered() %>% group_by(year) %>%
+    summarise(cases=sum(cases,na.rm=TRUE)) %>% slice_max(cases,n=1)
+  if(nrow(df)==0) return("N/A"); as.character(df$year[1])
+})
+
+output$kpi_avg <- renderText({
+  df <- weekly_nat(); if(nrow(df)==0) return("N/A")
+  format(round(mean(df$cases,na.rm=TRUE)),big.mark=",")
+})
+```
+
+## Row {height="78%"}
+
+```{r}
+#| title: "National Weekly Dengue Cases — Full Surveillance Timeline"
+plotlyOutput("overview_trend", height="420px")
+```
+
+```{r}
+#| context: server
+
+output$overview_trend <- renderPlotly({
+  df <- weekly_nat(); req(nrow(df)>0)
+  df <- df %>% arrange(start.date) %>%
+    mutate(roll8=rollmean(cases,k=8,fill=NA,align="right"))
+  pk <- df %>% slice_max(cases,n=1)
+
+  annual_avg <- df %>% group_by(year) %>%
+    summarise(yr_total=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    summarise(m=mean(yr_total)/52) %>% pull(m)
+
+  plot_ly(df, x=~start.date) %>%
+    add_trace(y=~cases, type="scatter", mode="none",
+              fill="tozeroy", fillcolor="rgba(192,57,43,0.12)", name="Cases") %>%
+    add_trace(y=~cases, type="scatter", mode="lines",
+              line=list(color="#C0392B",width=1),
+              name="Weekly cases", showlegend=FALSE) %>%
+    add_trace(y=~roll8, type="scatter", mode="lines",
+              line=list(color="#2C3E50",width=2,dash="dot"),
+              name="8-week rolling avg") %>%
+    add_segments(x=min(df$start.date), xend=max(df$start.date),
+                 y=annual_avg, yend=annual_avg,
+                 line=list(color="#27AE60",width=1.5,dash="dash"),
+                 name="Overall weekly avg") %>%
+    add_annotations(x=pk$start.date[1], y=pk$cases[1],
+      text=paste0("<b>Peak: ",format(pk$cases[1],big.mark=","),"</b>"),
+      showarrow=TRUE, arrowhead=2, arrowcolor="#C0392B", ax=0, ay=-40,
+      font=list(color="#C0392B",size=11)) %>%
+    layout(
+      xaxis=list(title="",showgrid=FALSE,
+                 rangeslider=list(visible=TRUE,thickness=0.06)),
+      yaxis=list(title="Weekly Reported Cases",gridcolor="#ECF0F1"),
+      legend=list(orientation="h",y=-0.25),
+      margin=list(t=36),
+      plot_bgcolor="white", paper_bgcolor="white",
+      hovermode="x unified",
+      annotations=list(list(
+        x=0, y=1.10, xref="paper", yref="paper", xanchor="left",
+        text="<i>Use rangeslider below to zoom into specific periods</i>",
+        showarrow=FALSE, font=list(size=10,color="#95a5a6")
+      ))
+    )
+})
+```
+
+# Trend Analysis
+
+## Row {height="50%"}
+
+```{r}
+#| title: "STL Trend — Smoothed Long-Run Direction"
+plotlyOutput("stl_trend_p", height="280px")
+```
+
+```{r}
+#| title: "Annual Incidence per 100,000 Population"
+plotlyOutput("incidence_plot", height="280px")
+```
+
+```{r}
+#| context: server
+
+output$stl_trend_p <- renderPlotly({
+  ts_data <- filtered() %>%
+    group_by(start.date) %>% summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    mutate(yw=yearweek(start.date)) %>% group_by(yw) %>%
+    summarise(cases=sum(cases),.groups="drop") %>%
+    as_tsibble(index=yw) %>% fill_gaps(cases=0)
+  req(nrow(ts_data)>104)
+
+  dcmp <- ts_data %>%
+    model(STL(cases ~ trend(window=52)+season(window="periodic"))) %>% components()
+
+  plot_ly(dcmp, x=~as.Date(yw)) %>%
+    add_trace(y=~cases, type="scatter", mode="lines",
+              line=list(color="#BDC3C7",width=0.8), name="Raw weekly cases") %>%
+    add_trace(y=~trend, type="scatter", mode="lines",
+              line=list(color="#C0392B",width=2.5), name="STL Trend") %>%
+    layout(
+      xaxis=list(title="",showgrid=FALSE),
+      yaxis=list(title="Cases",gridcolor="#ECF0F1"),
+      legend=list(orientation="h",y=-0.25),
+      margin=list(t=36),
+      plot_bgcolor="white", paper_bgcolor="white",
+      hovermode="x unified",
+      annotations=list(list(x=0,y=1.10,xref="paper",yref="paper",xanchor="left",
+        text="<i>Red line = STL trend (noise removed)</i>",
+        showarrow=FALSE,font=list(size=10,color="#95a5a6")))
+    )
+})
+
+output$incidence_plot <- renderPlotly({
+  
+  if (input$district_sel == "ALL") {
+    total_pop <- sum(pop_df$population)
+  } else {
+    total_pop <- pop_df %>% filter(district==input$district_sel) %>% pull(population)
+    if (length(total_pop)==0) total_pop <- sum(pop_df$population)
+  }
+
+  df <- filtered() %>% group_by(year) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    mutate(incidence=(cases/total_pop)*100000)
+  req(nrow(df)>0)
+
+  avg_inc <- mean(df$incidence,na.rm=TRUE)
+  df <- df %>% mutate(col=if_else(incidence>avg_inc,"#C0392B","#85929E"))
+
+  plot_ly(df, x=~year, y=~incidence, type="bar",
+          marker=list(color=df$col),
+          text=~round(incidence,1), textposition="outside",
+          hovertemplate="<b>%{x}</b><br>Incidence: %{y:.1f} per 100k<extra></extra>") %>%
+    add_segments(x=min(df$year)-0.5, xend=max(df$year)+0.5,
+                 y=avg_inc, yend=avg_inc,
+                 line=list(color="#2C3E50",width=2,dash="dash"),
+                 name="Period average") %>%
+    layout(
+      xaxis=list(title="Year",tickformat="d"),
+      yaxis=list(title="Incidence per 100,000",gridcolor="#ECF0F1"),
+      plot_bgcolor="white", paper_bgcolor="white",
+      showlegend=FALSE,
+      margin=list(b=80, t=30),
+      annotations=list(list(x=0.5,y=-0.42,xref="paper",yref="paper",xanchor="center",
+        text="<i>Red bars exceed period average | Based on district population estimates</i>",
+        showarrow=FALSE,font=list(size=10,color="#95a5a6")))
+    )
+})
+```
+
+## Row {height="50%"}
+
+```{r}
+#| title: "Annual Total Cases"
+plotlyOutput("annual_bar", height="280px")
+```
+
+```{r}
+#| title: "Trend Summary Statistics"
+uiOutput("trend_summary_card")
+```
+
+```{r}
+#| context: server
+
+output$annual_bar <- renderPlotly({
+  df <- filtered() %>% group_by(year) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>% arrange(year)
+  req(nrow(df)>0)
+
+  avg_cases <- mean(df$cases,na.rm=TRUE)
+  df <- df %>% mutate(
+    col = case_when(
+      year == 2017 ~ "#C0392B",
+      cases > avg_cases ~ "#E67E22",
+      TRUE ~ "#BDC3C7"
+    )
+  )
+
+  plot_ly(df, x=~year, y=~cases, type="bar",
+          marker=list(color=df$col),
+          hovertemplate="<b>%{x}</b><br>Cases: %{y:,}<extra></extra>") %>%
+    add_segments(x=min(df$year)-0.5, xend=max(df$year)+0.5,
+                 y=avg_cases, yend=avg_cases,
+                 line=list(color="#2C3E50",width=2,dash="dot"),
+                 name="Annual average") %>%
+    layout(
+      xaxis=list(title="Year",tickformat="d"),
+      yaxis=list(title="Total Annual Cases",gridcolor="#ECF0F1"),
+      plot_bgcolor="white", paper_bgcolor="white",
+      showlegend=FALSE,
+      margin=list(b=80, t=30),
+      annotations=list(
+        list(x=0.5,y=-0.42,xref="paper",yref="paper",xanchor="center",
+          text="<i>Red=2017 peak | Orange=above average | Grey=below average</i>",
+          showarrow=FALSE,font=list(size=10,color="#95a5a6"))
+      )
+    )
+})
+
+output$trend_summary_card <- renderUI({
+  df <- filtered() %>% group_by(year) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>% arrange(year)
+  req(nrow(df)>=2)
+
+  worst_yr   <- df %>% slice_max(cases,n=1)
+  avg_annual <- round(mean(df$cases,na.rm=TRUE),0)
+  n_yrs      <- nrow(df)
+  first_val  <- df$cases[1]; last_val <- df$cases[n_yrs]
+  cagr       <- round((((last_val/first_val)^(1/(n_yrs-1)))-1)*100,1)
+  trend_dir  <- if(cagr>2)"Rising" else if(cagr< -2)"Declining" else "Stable"
+  trend_icon <- if(trend_dir=="Rising")"↑" else if(trend_dir=="Declining")"↓" else "→"
+  trend_col  <- if(trend_dir=="Rising")"#C0392B" else if(trend_dir=="Declining")"#27AE60" else "#E67E22"
+
+  n_above <- sum(df$cases > avg_annual)
+
+  tags$div(style="padding:18px;font-family:sans-serif;",
+    tags$h4(style="color:#2C3E50;margin-top:0;border-bottom:2px solid #ECF0F1;padding-bottom:8px;",
+      "Trend Summary"),
+
+    tags$table(style="width:100%;border-collapse:collapse;font-size:13px;",
+      tags$tr(
+        tags$td(style="padding:8px 4px;color:#666;","Worst Outbreak Year"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#C0392B;",
+          paste0(worst_yr$year[1]," (",format(worst_yr$cases[1],big.mark=",")," cases)"))
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:8px 4px;color:#666;","Average Annual Cases"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#2C3E50;",
+          format(avg_annual,big.mark=","))
+      ),
+      tags$tr(
+        tags$td(style="padding:8px 4px;color:#666;","Years Above Average"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#E67E22;",
+          paste0(n_above," of ",n_yrs," years"))
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:8px 4px;color:#666;","CAGR (first → last year)"),
+        tags$td(style="padding:8px 4px;font-weight:700;",
+          paste0(cagr,"%"))
+      ),
+      tags$tr(
+        tags$td(style="padding:8px 4px;color:#666;","Overall Trend Direction"),
+        tags$td(style=paste0("padding:8px 4px;font-weight:700;font-size:16px;color:",trend_col,";"),
+          paste0(trend_icon," ",trend_dir))
+      )
+    )
+  )
+})
+```
+
+# Seasonality
+
+## Row {height="50%"}
+
+```{r}
+#| title: "Seasonal Pattern — One Line per Year"
+plotlyOutput("seasonal_lines", height="330px")
+```
+
+```{r}
+#| title: "Year x Month Heatmap"
+plotlyOutput("week_heatmap", height="290px")
+```
+
+```{r}
+#| context: server
+
+output$seasonal_lines <- renderPlotly({
+  df <- filtered() %>%
+    group_by(year, epi_week) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop")
+  req(nrow(df)>0)
+
+  yrs   <- sort(unique(df$year))
+  n_yrs <- length(yrs)
+  
+  pal   <- grDevices::hcl.colors(n_yrs, palette = "Dark 3")
+  names(pal) <- as.character(yrs)
+  if ("2017" %in% names(pal)) pal["2017"] <- "#C0392B"
+
+  p <- plot_ly()
+  for (yr in yrs) {
+    d <- df %>% filter(year==yr)
+    p <- p %>% add_trace(data=d, x=~epi_week, y=~cases,
+                         type="scatter", mode="lines",
+                         line=list(color=pal[as.character(yr)],
+                                   width=if(yr==2017) 2.5 else 1.2),
+                         name=as.character(yr),
+                         opacity=if(yr==2017) 1 else 0.8,
+                         
+                         showlegend=if(yr==2017) TRUE else FALSE,
+                         hovertemplate=paste0("<b>",yr,"</b> | Wk %{x}: %{y:,} cases<extra></extra>"))
+  }
+
+  # avg line
+  avg_wk <- df %>% group_by(epi_week) %>% summarise(avg=mean(cases,na.rm=TRUE))
+  p <- p %>%
+    add_trace(data=avg_wk, x=~epi_week, y=~avg,
+              type="scatter", mode="lines",
+              line=list(color="#2C3E50",width=2.5,dash="dot"),
+              name="Multi-year average") %>%
+    layout(
+      xaxis=list(title="Epidemiological Week",showgrid=FALSE,
+                 tickvals=seq(1,52,by=4)),
+      yaxis=list(title="Cases",gridcolor="#ECF0F1"),
+      legend=list(orientation="v", x=1.01, y=1, xanchor="left",
+                  font=list(size=10)),
+      margin=list(r=85, b=64, t=18),
+      plot_bgcolor="white", paper_bgcolor="white",
+      hovermode="x unified",
+      annotations=list(list(x=0.5,y=-0.30,xref="paper",yref="paper",xanchor="center",
+        text="<i>Each line = one year (hover to identify) · Bold red = 2017 · Navy dashed = average</i>",
+        showarrow=FALSE,font=list(size=9,color="#95a5a6")))
+    )
+  p
+})
+
+output$week_heatmap <- renderPlotly({
+  df <- filtered() %>%
+    group_by(year, month_num, month) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop")
+  req(nrow(df)>0)
+
+  mat <- df %>%
+    select(year, month_num, cases) %>%
+    pivot_wider(id_cols=year, names_from=month_num,
+                values_from=cases, values_fill=0)
+  mo_cols  <- setdiff(names(mat),"year")
+  mat_vals <- as.matrix(mat[,mo_cols])
+
+  month_labels <- month.abb[as.integer(mo_cols)]
+
+  plot_ly(x=month_labels, y=as.character(mat$year), z=mat_vals,
+          type="heatmap",
+          colorscale=list(
+            c(0,"#FDFEFE"), c(0.2,"#FADBD8"),
+            c(0.5,"#E74C3C"), c(0.8,"#922B21"), c(1,"#4A0D0D")
+          ),
+          colorbar=list(title="Cases"),
+          hovertemplate="Month: %{x}<br>Year: %{y}<br>Cases: %{z:,}<extra></extra>") %>%
+    layout(
+      xaxis=list(title="Month",
+                 categoryorder="array",
+                 categoryarray=month.abb),
+      yaxis=list(title="Year"),
+      plot_bgcolor="white", paper_bgcolor="white"
+    )
+})
+```
+
+## Row {height="50%"}
+
+```{r}
+#| title: "Monthly Case Distribution — Seasonal Boxplots"
+plotlyOutput("month_box", height="290px")
+```
+
+```{r}
+#| title: "Seasonality Summary"
+uiOutput("season_card")
+```
+
+```{r}
+#| context: server
+
+output$month_box <- renderPlotly({
+  df <- filtered() %>%
+    group_by(start.date, month, month_num) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>% arrange(month_num)
+  req(nrow(df)>0)
+
+  plot_ly(df, x=~month, y=~cases, type="box",
+          color=~month,
+          colors=colorRampPalette(c("#FADBD8","#E74C3C","#922B21"))(12),
+          hovertemplate="<b>%{x}</b><br>Cases: %{y:,}<extra></extra>",
+          boxmean=TRUE) %>%
+    layout(
+      xaxis=list(title="Month", categoryorder="array", categoryarray=month.abb),
+      yaxis=list(title="Weekly Cases",gridcolor="#ECF0F1"),
+      showlegend=FALSE,
+      margin=list(b=70, t=30),
+      plot_bgcolor="white", paper_bgcolor="white",
+      annotations=list(list(x=0.5,y=-0.3,xref="paper",yref="paper",xanchor="center",
+        text="<i>Dot inside box = mean | Box = IQR | Whiskers = 1.5x IQR</i>",
+        showarrow=FALSE,font=list(size=10,color="#95a5a6")))
+    )
+})
+
+output$season_card <- renderUI({
+  df <- filtered() %>%
+    group_by(month_num, month) %>%
+    summarise(total=sum(cases,na.rm=TRUE),
+              avg=mean(cases,na.rm=TRUE),.groups="drop") %>%
+    arrange(month_num)
+  req(nrow(df)>0)
+
+  peak_mo  <- df %>% slice_max(avg,n=1)
+  trough_mo <- df %>% slice_min(avg,n=1)
+
+  
+  peak1_avg <- df %>% filter(month_num %in% 5:7) %>% summarise(m=mean(avg)) %>% pull(m)
+  peak2_avg <- df %>% filter(month_num %in% 10:11) %>% summarise(m=mean(avg)) %>% pull(m)
+  offpeak   <- df %>% filter(month_num %in% c(1:3,8)) %>% summarise(m=mean(avg)) %>% pull(m)
+  bimodal   <- (peak1_avg > offpeak*1.3) & (peak2_avg > offpeak*1.3)
+
+  wk_df <- filtered() %>%
+    group_by(start.date, epi_week, month_num) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop")
+  peak_wk_range <- wk_df %>% slice_max(cases,n=10) %>%
+    summarise(lo=min(epi_week),hi=max(epi_week))
+
+  tags$div(style="padding:18px;font-family:sans-serif;",
+    tags$h4(style="color:#2C3E50;margin-top:0;border-bottom:2px solid #ECF0F1;padding-bottom:8px;",
+      "Seasonality Summary"),
+
+    tags$table(style="width:100%;border-collapse:collapse;font-size:13px;",
+      tags$tr(
+        tags$td(style="padding:8px 4px;color:#666;","Peak Month"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#C0392B;",
+          paste0(peak_mo$month[1]," (avg ",round(peak_mo$avg[1])," cases/wk)"))
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:8px 4px;color:#666;","Lowest Month"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#27AE60;",
+          paste0(trough_mo$month[1]," (avg ",round(trough_mo$avg[1])," cases/wk)"))
+      
+     
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:8px 4px;color:#666;","Peak Season 1"),
+        tags$td(style="padding:8px 4px;font-weight:700;","May – July (SW Monsoon)")
+      ),
+      tags$tr(
+        tags$td(style="padding:8px 4px;color:#666;","Peak Season 2"),
+        tags$td(style="padding:8px 4px;font-weight:700;","Oct – Nov (NE Inter-monsoon)")
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:8px 4px;color:#666;","Top-10 Peak Weeks"),
+        tags$td(style="padding:8px 4px;font-weight:700;color:#E67E22;",
+          paste0("Wk ",peak_wk_range$lo," – Wk ",peak_wk_range$hi))
+      )
+    )
+  )
+})
+```
+
+# Outbreak Detection
+
+## Row {height="22%"}
+
+```{r}
+#| title: "Total Outbreak Weeks"
+value_box(
+  title    = "Outbreak Weeks Detected",
+  value    = textOutput("ob_count"),
+  showcase = bs_icon("exclamation-triangle-fill"),
+  theme    = value_box_theme(bg="#C0392B", fg="white")
+)
+```
+
+```{r}
+#| title: "Severe Episodes"
+value_box(
+  title    = "Severe Outbreak Weeks",
+  value    = textOutput("ob_severe"),
+  showcase = bs_icon("fire"),
+  theme    = value_box_theme(bg="#8E44AD", fg="white")
+)
+```
+
+```{r}
+#| title: "Last Outbreak Period"
+value_box(
+  title    = "Most Recent Outbreak Week",
+  value    = textOutput("ob_last"),
+  showcase = bs_icon("clock-history"),
+  theme    = value_box_theme(bg="#E67E22", fg="white")
+)
+```
+
+```{r}
+#| title: "Max Excess Cases"
+value_box(
+  title    = "Max Excess Cases (single week)",
+  value    = textOutput("ob_max_excess"),
+  showcase = bs_icon("bar-chart-line-fill"),
+  theme    = value_box_theme(bg="#2C3E50", fg="white")
+)
+```
+
+```{r}
+#| context: server
+
+
+outbreak_df <- reactive({
+  df <- weekly_nat() %>% arrange(start.date)
+  req(nrow(df)>20)
+
+  
+  df <- df %>%
+    mutate(
+      roll_med  = rollapply(cases, 12, median, fill=NA, align="right"),
+      roll_mad  = rollapply(cases, 12, mad,    fill=NA, align="right"),
+      
+      thr_minor    = roll_med + 1.5 * roll_mad,
+      thr_moderate = roll_med + 2.5 * roll_mad,
+      thr_severe   = roll_med + 4.0 * roll_mad,
+      severity = case_when(
+        !is.na(thr_severe)   & cases > thr_severe   ~ "Severe",
+        !is.na(thr_moderate) & cases > thr_moderate ~ "Moderate",
+        !is.na(thr_minor)    & cases > thr_minor    ~ "Minor",
+        TRUE ~ "Normal"
+      ),
+      excess = pmax(cases - roll_med, 0)
+    )
+  df
+})
+
+output$ob_count <- renderText({
+  df <- outbreak_df() %>% filter(severity != "Normal")
+  format(nrow(df), big.mark=",")
+})
+
+output$ob_severe <- renderText({
+  df <- outbreak_df() %>% filter(severity == "Severe")
+  as.character(nrow(df))
+})
+
+output$ob_last <- renderText({
+  df <- outbreak_df() %>% filter(severity != "Normal") %>% slice_max(start.date,n=1)
+  if(nrow(df)==0) return("None in period")
+  format(df$start.date[1], "%d %b %Y")
+})
+
+output$ob_max_excess <- renderText({
+  df <- outbreak_df()
+  format(round(max(df$excess,na.rm=TRUE)), big.mark=",")
+})
+```
+
+## Row {height="55%"}
+
+```{r}
+#| title: "Weekly Cases with Outbreak Threshold"
+plotlyOutput("outbreak_plot", height="320px")
+```
+
+```{r}
+#| context: server
+
+output$outbreak_plot <- renderPlotly({
+  df <- outbreak_df(); req(nrow(df)>0)
+
+  
+  df <- df %>%
+    mutate(
+      roll_mean = rollapply(cases, 12, mean, fill=NA, align="right"),
+      roll_sd   = rollapply(cases, 12, sd,   fill=NA, align="right"),
+      threshold = roll_mean + 2 * roll_sd
+    )
+
+  plot_ly(df, x=~start.date) %>%
+    add_trace(y=~cases, type="scatter", mode="none",
+              fill="tozeroy", fillcolor="rgba(192,57,43,0.12)",
+              name="Cases", showlegend=FALSE) %>%
+    add_trace(y=~cases, type="scatter", mode="lines",
+              line=list(color="#C0392B", width=1.2),
+              name="Weekly cases") %>%
+    add_trace(y=~threshold, type="scatter", mode="lines",
+              line=list(color="#2C3E50", width=2, dash="dash"),
+              name="Epidemic threshold (mean + 2 SD)") %>%
+    layout(
+      xaxis=list(title="", showgrid=FALSE,
+                 rangeslider=list(visible=TRUE, thickness=0.06)),
+      yaxis=list(title="Weekly Reported Cases", gridcolor="#ECF0F1"),
+      legend=list(orientation="h", y=-0.25),
+      margin=list(t=36),
+      plot_bgcolor="white", paper_bgcolor="white",
+      hovermode="x unified",
+      annotations=list(list(x=0, y=1.10, xref="paper", yref="paper", xanchor="left",
+        text="<i>Red = raw weekly cases | Dashed navy = 12-week rolling mean + 2 SD threshold</i>",
+        showarrow=FALSE, font=list(size=10, color="#95a5a6")))
+    )
+})
+```
+
+## Row {height="23%"}
+
+```{r}
+#| title: "Outbreak Weeks by Severity — Summary Table"
+DTOutput("outbreak_table")
+```
+
+```{r}
+#| context: server
+
+output$outbreak_table <- renderDT({
+  df <- outbreak_df() %>% filter(severity!="Normal") %>%
+    mutate(Excess=round(excess), Baseline=round(roll_med),
+           Minor_Thr=round(thr_minor), Severe_Thr=round(thr_severe)) %>%
+    select(Date=start.date, Year=year, Week=epi_week,
+           Severity=severity, Reported=cases, Baseline,
+           Excess, Severe_Thr) %>%
+    arrange(desc(Date))
+
+  sev_colors <- c("Minor"="#FDEBD0","Moderate"="#FAD7A0","Severe"="#FADBD8")
+
+  datatable(df, rownames=FALSE, filter="top",
+            options=list(pageLength=6,dom="tip"),
+            class="table-hover table-condensed") %>%
+    formatStyle("Severity",
+                backgroundColor=styleEqual(
+                  c("Minor","Moderate","Severe"),
+                  c("#FDEBD0","#FAD7A0","#FADBD8")),
+                fontWeight="bold") %>%
+    formatStyle("Reported",
+                background=styleColorBar(range(df$Reported),"#C0392B"),
+                backgroundSize="100% 90%", backgroundRepeat="no-repeat",
+                backgroundPosition="center")
+})
+```
+
+# District Profiles
+
+## Row {height="50%"}
+
+```{r}
+#| title: "Ranked Districts by Total Cases — Horizontal Bar Chart"
+plotlyOutput("district_bar", height="320px")
+```
+
+```{r}
+#| title: "Weekly Trends — District Comparison"
+plotlyOutput("district_lines", height="320px")
+```
+
+```{r}
+#| context: server
+
+output$district_bar <- renderPlotly({
+  df <- dengue %>%
+    filter(year>=input$year_sel[1], year<=input$year_sel[2]) %>%
+    group_by(district) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    arrange(cases) %>%
+    left_join(pop_df, by="district") %>%
+    mutate(incidence=(cases/population)*100000,
+           label=paste0(format(cases,big.mark=","),
+                        " (",round(incidence)," /100k)"))
+  req(nrow(df)>0)
+
+  max_cases <- max(df$cases)
+  df <- df %>% mutate(
+    col=case_when(
+      cases==max_cases ~ "#C0392B",
+      district==input$district_sel ~ "#8E44AD",
+      TRUE ~ "#85929E"
+    )
+  )
+
+  plot_ly(df, x=~cases, y=~reorder(district,cases), type="bar",
+          orientation="h",
+          marker=list(color=df$col),
+          text=~label, textposition="outside",
+          hovertemplate="<b>%{y}</b><br>%{text}<extra></extra>") %>%
+    layout(
+      xaxis=list(title="Total Cases",gridcolor="#ECF0F1"),
+      yaxis=list(title="",tickfont=list(size=10)),
+      showlegend=FALSE,
+      plot_bgcolor="white", paper_bgcolor="white",
+      margin=list(l=110, r=120, b=70, t=20),
+      annotations=list(list(x=0.5,y=-0.32,xref="paper",yref="paper",xanchor="center",
+        text="<i>Red=highest | Purple=selected district | Numbers show incidence per 100k</i>",
+        showarrow=FALSE,font=list(size=10,color="#95a5a6")))
+    )
+})
+
+output$district_lines <- renderPlotly({
+  sel <- input$district_multi
+  req(length(sel)>=1)
+
+  df <- dengue %>%
+    filter(year>=input$year_sel[1], year<=input$year_sel[2],
+           district %in% sel) %>%
+    group_by(start.date, district) %>%
+    summarise(cases=sum(cases,na.rm=TRUE),.groups="drop")
+  req(nrow(df)>0)
+
+  n <- length(sel)
+  pal <- colorRampPalette(c("#C0392B","#E67E22","#8E44AD","#2C3E50","#27AE60","#1ABC9C"))(max(n,2))
+
+  p <- plot_ly()
+  for (i in seq_along(sel)) {
+    d <- df %>% filter(district==sel[i])
+    p <- p %>% add_trace(data=d, x=~start.date, y=~cases,
+                         type="scatter", mode="lines",
+                         line=list(color=pal[i],width=1.5),
+                         name=sel[i],
+                         hovertemplate=paste0("<b>",sel[i],"</b><br>%{x|%Y-%m-%d}: %{y:,}<extra></extra>"))
+  }
+  p %>% layout(
+    xaxis=list(title="",showgrid=FALSE),
+    yaxis=list(title="Weekly Cases",gridcolor="#ECF0F1"),
+    legend=list(orientation="h",y=-0.25,font=list(size=10)),
+    margin=list(t=36),
+    plot_bgcolor="white", paper_bgcolor="white",
+    hovermode="x unified",
+    annotations=list(list(x=0,y=1.10,xref="paper",yref="paper",xanchor="left",
+      text="<i>Use 'Districts (multi-compare)' in sidebar to add/remove districts</i>",
+      showarrow=FALSE,font=list(size=10,color="#95a5a6")))
+  )
+})
+```
+
+## Row {height="50%"}
+
+```{r}
+#| title: "District x Year Case Heatmap — Top 15 Districts"
+plotlyOutput("dist_year_heat", height="300px")
+```
+
+```{r}
+#| title: "District Summary"
+uiOutput("district_card")
+```
+
+```{r}
+#| context: server
+
+output$dist_year_heat <- renderPlotly({
+  top15 <- dengue %>%
+    filter(year>=input$year_sel[1], year<=input$year_sel[2]) %>%
+    group_by(district) %>% summarise(tot=sum(cases,na.rm=TRUE)) %>%
+    slice_max(tot,n=15) %>% pull(district)
+
+  df <- dengue %>%
+    filter(year>=input$year_sel[1], year<=input$year_sel[2],
+           district %in% top15) %>%
+    group_by(year,district) %>% summarise(cases=sum(cases,na.rm=TRUE),.groups="drop")
+  req(nrow(df)>0)
+
+  mat <- df %>% pivot_wider(id_cols=district, names_from=year,
+                             values_from=cases, values_fill=0)
+  yr_cols  <- setdiff(names(mat),"district")
+  mat_vals <- as.matrix(mat[,yr_cols])
+
+  plot_ly(x=yr_cols, y=mat$district, z=mat_vals,
+          type="heatmap",
+          colorscale=list(
+            c(0,"#FDFEFE"), c(0.15,"#FADBD8"),
+            c(0.4,"#E74C3C"), c(0.7,"#922B21"), c(1,"#4A0D0D")
+          ),
+          colorbar=list(title="Annual Cases"),
+          hovertemplate="Year: %{x}<br>District: %{y}<br>Cases: %{z:,}<extra></extra>") %>%
+    layout(
+      xaxis=list(title="Year",tickangle=-45,tickformat="d"),
+      yaxis=list(title=""),
+      plot_bgcolor="white", paper_bgcolor="white"
+    )
+})
+
+output$district_card <- renderUI({
+  df_all <- dengue %>%
+    filter(year>=input$year_sel[1], year<=input$year_sel[2]) %>%
+    group_by(district) %>%
+    summarise(total=sum(cases,na.rm=TRUE),.groups="drop") %>%
+    arrange(desc(total)) %>%
+    mutate(rank=row_number())
+  req(nrow(df_all)>0)
+
+  # Selected district stats
+  sel <- input$district_sel
+  if (sel=="ALL") {
+    sel_row  <- df_all %>% slice(1)
+    sel_name <- paste0(sel_row$district[1]," (top district)")
+  } else {
+    sel_row  <- df_all %>% filter(district==sel)
+    sel_name <- sel
+  }
+
+  top3 <- df_all %>% head(3)
+  pop_sel <- pop_df %>% filter(district==(if(sel=="ALL") df_all$district[1] else sel)) %>% pull(population)
+  if(length(pop_sel)==0) pop_sel <- NA
+  inc_sel <- if(!is.na(pop_sel) && nrow(sel_row)>0) round((sel_row$total[1]/pop_sel)*100000,1) else "N/A"
+
+  tags$div(style="padding:18px;font-family:sans-serif;",
+    tags$h4(style="color:#2C3E50;margin-top:0;border-bottom:2px solid #ECF0F1;padding-bottom:8px;",
+      "District Summary"),
+
+    tags$p(style="font-size:12px;color:#666;margin-bottom:10px;",
+      paste0("Selected: ", sel_name)),
+
+    tags$table(style="width:100%;border-collapse:collapse;font-size:13px;",
+      tags$tr(
+        tags$td(style="padding:7px 4px;color:#666;","Rank (by cases)"),
+        tags$td(style="padding:7px 4px;font-weight:700;color:#C0392B;",
+          if(nrow(sel_row)>0) paste0("#",sel_row$rank[1]," of ",nrow(df_all)) else "N/A")
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:7px 4px;color:#666;","Total Cases"),
+        tags$td(style="padding:7px 4px;font-weight:700;",
+          if(nrow(sel_row)>0) format(sel_row$total[1],big.mark=",") else "N/A")
+      ),
+      tags$tr(
+        tags$td(style="padding:7px 4px;color:#666;","Incidence /100k"),
+        tags$td(style="padding:7px 4px;font-weight:700;color:#E67E22;",
+          paste0(inc_sel))
+      ),
+      tags$tr(style="background:#f9f9f9;",
+        tags$td(style="padding:7px 4px;color:#666;","Top 3 Districts"),
+        tags$td(style="padding:7px 4px;font-weight:700;font-size:11px;",
+          paste(top3$district, collapse=" → "))
+      ),
+      tags$tr(
+        tags$td(style="padding:7px 4px;color:#666;","Top 3 Case Shares"),
+        tags$td(style="padding:7px 4px;font-size:11px;",
+          paste0(round(top3$total/sum(df_all$total)*100,1),"%",collapse=" | "))
+      )
+    )
+  )
+})
+```
+
+# Data Explorer
+
+## Row
+
+```{r}
+#| title: "Full Weekly District Data — Searchable, Filterable, Downloadable"
+DTOutput("full_table")
+```
+
+```{r}
+#| context: server
+
+output$full_table <- renderDT({
+  df <- filtered() %>%
+    select(Year=year, Week=epi_week, Start_Date=start.date,
+           End_Date=end.date, District=district, Cases=cases) %>%
+    arrange(desc(Start_Date))
+  req(nrow(df)>0)
+
+  datatable(df, filter="top", rownames=FALSE,
+            class="table-hover table-condensed table-striped",
+            options=list(
+              pageLength=20,
+              dom="Blfrtip",
+              lengthMenu=list(c(10,20,50,100,-1),c("10","20","50","100","All")),
+              columnDefs=list(list(className="dt-center",targets=c(0,1,5)))
+            )) %>%
+    formatStyle("Cases",
+                background=styleColorBar(c(0,max(df$Cases,na.rm=TRUE)),"#C0392B"),
+                backgroundSize="90% 75%",
+                backgroundRepeat="no-repeat",
+                backgroundPosition="center") %>%
+    formatDate("Start_Date", method="toLocaleDateString") %>%
+    formatDate("End_Date",   method="toLocaleDateString")
+})
+```
+
+## References
+
+This dashboard uses data from the following sources:
+
+1.  Talagala, T. (2026). *denguedatahub: A Tidy Format Datasets of Dengue by Country*. R package version 4.1.1.\
+    <https://thiyangt.github.io/denguedatahubweb/>
+
+2.  Department of Census and Statistics, Sri Lanka.\
+    <https://www.statistics.gov.lk/>
